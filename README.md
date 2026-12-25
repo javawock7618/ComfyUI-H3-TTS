@@ -15,7 +15,8 @@ All-in-One **MiniMax-H3 Text-to-Speech (TTS)** and **Video-to-Audio (V2A / Lip-S
 - **TTS Mode (Audio-Only Fast Generation & Smart Tail Trim)**
   - Smart tail trimming avoids cutting mid-syllable when `Exact Trim` is enabled in TTS mode—extending to the natural end of speech + 0.15s decay with a smooth 50ms cosine fade-out (V2A mode still trims strictly to exact video length).
   - Uses a minimal `32×32` video latent internally and decodes only audio via `VAEDecodeAudio`, skipping full video generation and video VAE decode.
-- **V2A / Lip-Sync Mode (Video-Guided Audio)**
+- **V2A / Video-Driven Audio Mode (Video-Guided SFX & Ambience)**
+  - Combines `ref_video_0` (so Qwen3-VL sees visual scene context and quiet cuts) with full Video-Driven locking (`noise_mask = 0.0` across all video latent frames, denoising only audio at `1.0`), improving timing synchronization with visual actions and scene cuts. For multi-scene V2A videos (~20s), `Fuse = none` (single pass) is recommended.
   - Streams original frames into a pre-allocated buffer (zero double-RAM `stack()` spike) and downscales a lightweight `128px` (32px-aligned, `area`) guide video in 64-frame chunks for `MiniMaxH3ReferenceToVideo` + `VAEEncode` + `LTXVConcatAVLatent` + `MiniMaxH3AddGuide (frame_idx=0)`.
   - Automatically resamples non-24fps videos onto the 24fps H3 timeline and trims decoded audio to the exact video duration (`frame_count / fps`).
 - **Long-Form Chained Context Windows (`chained-ccw`) & Anti-Repetition**

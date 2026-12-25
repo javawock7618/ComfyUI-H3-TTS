@@ -850,6 +850,31 @@ def _make_av_nested(v: torch.Tensor, a: torch.Tensor) -> Any:
     return NestedTensor((v, a))
 
 
+def _build_v2a_video_locked_mask(
+    v: torch.Tensor,
+    a: torch.Tensor,
+    video_anchor_strength: float,
+    audio_overlap_tokens: int = 0,
+    audio_anchor_strength: float = 1.0,
+) -> Any:
+    """
+    Build a Video-Driven AV noise_mask NestedTensor((mv, ma)) for V2A mode:
+    - Video stream `mv` is locked across ALL frames to `1.0 - video_anchor_strength`
+      (0.0 by default), keeping the encoded guide video clean through every denoising
+      step so generated sound effects and speech stay tightly synchronized to visual events.
+    - Audio stream `ma` is 1.0 (full generation) on new tokens and optionally locked
+      to `1.0 - audio_anchor_strength` on CCW overlap tokens `[:audio_overlap_tokens]`.
+    """
+    v_denoise = max(0.0, min(1.0, 1.0 - float(video_anchor_strength)))
+    mv = torch.full((v.shape[0], 1, v.shape[2], 1, 1), v_denoise, dtype=torch.float32, device=v.device)
+    ma_shape = [a.shape[0]] + [1] * (a.ndim - 2) + [a.shape[-1]]
+    ma = torch.ones(ma_shape, dtype=torch.float32, device=v.device)
+    if audio_overlap_tokens > 0:
+        ov = min(int(audio_overlap_tokens), int(a.shape[-1]))
+        ma[..., :ov] = max(0.0, min(1.0, 1.0 - float(audio_anchor_strength)))
+    return _make_av_nested(mv, ma)
+
+
 def _blend_audio_latent_into_buffer(
     full_a: torch.Tensor,
     win_a: torch.Tensor,
@@ -1439,6 +1464,8 @@ class ComfyUIH3TTS:
             win_video = guide_video[s_f:e_f]
 
             wp = win_prompts[idx] if idx < len(win_prompts) else win_prompts[-1]
+            # Pass win_video as ref_video_0 so Qwen3-VL sees visual context (action vs. silence)
+            # while Video-Driven noise_mask locks the 1:1 encoded video latent across all steps.
             win_pos, win_av_lat = self._get_or_build_ref2v(
                 cache_conditioning, clip, wp, gw, gh, win_f,
                 ref_image_size, vae_video, vae_audio, ref_images, win_video, ref_audio,
@@ -1450,7 +1477,6 @@ class ComfyUIH3TTS:
             wv, wa = _split_av_nested(win_concat_lat["samples"])
             wv = wv.detach().to("cpu")
             wa = wa.detach().to("cpu")
-            win_vlat = wv.shape[2]
             win_alat = wa.shape[-1]
 
             if full_a is None:
@@ -1460,21 +1486,23 @@ class ComfyUIH3TTS:
                     device="cpu",
                 )
 
-            win_latent: Dict[str, Any] = {"samples": _make_av_nested(wv, wa)}
+            copy_a = 0
             if idx > 0 and ov_a > 0:
                 copy_a = min(ov_a, win_alat, total_alat - w["s_alat"])
                 if copy_a > 0:
                     wa[..., :copy_a].copy_(full_a[..., w["s_alat"] : w["s_alat"] + copy_a])
 
-                mv = torch.ones((wv.shape[0], 1, win_vlat, 1, 1), dtype=torch.float32, device="cpu")
-                ma_shape = [wa.shape[0]] + [1] * (wa.ndim - 2) + [win_alat]
-                ma = torch.ones(ma_shape, dtype=torch.float32, device="cpu")
-                if ov_v > 0:
-                    mv[:, :, : min(ov_v, win_vlat)] = max(0.0, min(1.0, 1.0 - float(video_anchor_strength)))
-                if copy_a > 0:
-                    ma[..., :copy_a] = max(0.0, min(1.0, 1.0 - float(audio_anchor_strength)))
-                win_latent["samples"] = _make_av_nested(wv, wa)
-                win_latent["noise_mask"] = _make_av_nested(mv, ma)
+            # Video-Driven lock on EVERY V2A window: lock all video latent frames (0.0 default)
+            # and denoise only audio (1.0 on new tokens, anchored on overlap).
+            win_latent: Dict[str, Any] = {
+                "samples": _make_av_nested(wv, wa),
+                "noise_mask": _build_v2a_video_locked_mask(
+                    wv, wa,
+                    video_anchor_strength=video_anchor_strength,
+                    audio_overlap_tokens=copy_a,
+                    audio_anchor_strength=audio_anchor_strength,
+                ),
+            }
 
             win_seed = int(seed) + (idx if seed_offset_per_window else 0)
             m_clone = model.clone()
@@ -1639,12 +1667,24 @@ class ComfyUIH3TTS:
                         )
                     else:
                         _send_progress(unique_id, f"V2A Conditioning ({gw}x{gh}, {total_frames}f)", 0.10, "running")
+                        # Pass guide_video as ref_video_0 so Qwen3-VL understands visual scene cuts
+                        # and quiet moments, combined with full Video-Driven video latent lock.
                         pos, av_lat = self._get_or_build_ref2v(
                             cache_conditioning, clip, active_prompt, gw, gh, total_frames,
                             ref_image_size, vae_video, vae_audio, ref_images, guide_video, ref_audio,
                         )
                         guided_pos, concat_lat = self._build_v2a_guided_inputs(
                             pos, av_lat, guide_video, vae_video, vae_audio,
+                        )
+                        # Video-Driven lock: keep encoded guide video latent clean (noise_mask=0.0)
+                        # across all steps so audio synchronizes tightly with visual events.
+                        sv, sa = _split_av_nested(concat_lat["samples"])
+                        concat_lat = dict(concat_lat)
+                        concat_lat["noise_mask"] = _build_v2a_video_locked_mask(
+                            sv, sa,
+                            video_anchor_strength=video_anchor_strength,
+                            audio_overlap_tokens=0,
+                            audio_anchor_strength=audio_anchor_strength,
                         )
                         m_clone = model.clone()
                         _strip_existing_context_wrappers(m_clone)
