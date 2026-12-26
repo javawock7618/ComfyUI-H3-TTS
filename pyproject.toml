@@ -1,7 +1,7 @@
 [project]
 name = "comfyui-h3-tts"
 description = "All-in-One MiniMax-H3 Text-to-Speech (TTS) & Video-to-Audio (V2A) custom node for ComfyUI with built-in Video & Reference Image drop/folder slots, Chained Context Windows (chained-ccw), anti-repetition auto-split, smart TTS tail trim, and original-resolution pass-through images output."
-version = "0.1.1"
+version = "0.1.3"
 readme = "README.md"
 license = { file = "LICENSE" }
 dependencies = []

@@ -203,6 +203,290 @@ _QUOTE_SPAN_RE = re.compile(
     re.DOTALL,
 )
 
+_D_TAG_RE = re.compile(r"<d>(.*?)</d>", re.DOTALL | re.IGNORECASE)
+_JP_SMALL_KANA_RE = re.compile(r"[ぁぃぅぇぉゃゅょゎァィゥェォャュョヮヵヶ]")
+_JP_KANA_RE = re.compile(r"[ぁ-ゖァ-ヺー]")
+_CJK_KANJI_RE = re.compile(r"[\u4e00-\u9fff]")
+_LATIN_WORD_RE = re.compile(r"[A-Za-z0-9]+(?:'[A-Za-z0-9]+)*")
+_TS_RANGE_RE = re.compile(r"\[\s*\d+(?:\.\d+)?\s*[-–~]\s*(\d+(?:\.\d+)?)\s*s?\s*\]", re.IGNORECASE)
+_ELLIPSIS_RE = re.compile(r"…+|\.{3,}")
+_COMMA_PAUSE_RE = re.compile(r"[、,：:]")
+_SENT_PAUSE_RE = re.compile(r"[。!?！？]|(?<!\.)\.(?!\.)")
+_SENT_SPLIT_RE = re.compile(r"(?<=[。！？!?\n])|(?<=\.)\s+")
+
+TTS_SINGLE_PASS_MAX_SEC = 20.0
+TTS_CHUNK_TARGET_SEC = 10.5
+TTS_CHUNK_MAX_SEC = 14.0
+TTS_CHUNK_GAP_SEC = 0.28
+TTS_REF_AUDIO_MAX_SEC = 8.0
+
+
+def _extract_dialogue_segments(prompt: str) -> List[str]:
+    """
+    Extract spoken dialogue text segments from prompt.
+    Priority 1: <d>...</d> tags (used by llama.cpp TTS_V2A structured prompts).
+    Priority 2: Quoted dialogue (「...」, 『...』, “...”, "...").
+    """
+    if not prompt or not isinstance(prompt, str):
+        return []
+    d_matches = [m.group(1).strip() for m in _D_TAG_RE.finditer(prompt) if m.group(1).strip()]
+    if d_matches:
+        return d_matches
+
+    q_matches: List[str] = []
+    for m in _QUOTE_SPAN_RE.finditer(prompt):
+        raw = m.group(0).strip()
+        if len(raw) >= 2 and raw[0] in "「『“\"" and raw[-1] in "」』”\"":
+            inner = raw[1:-1].strip()
+            if inner:
+                q_matches.append(inner)
+    return q_matches
+
+
+def _estimate_segment_speech_sec(seg: str) -> float:
+    """Estimate natural spoken duration (without onset/tail headroom) for a single text segment."""
+    if not seg or not seg.strip():
+        return 0.0
+    ellipses = len(_ELLIPSIS_RE.findall(seg))
+    seg_no_ell = _ELLIPSIS_RE.sub(" ", seg)
+
+    # Japanese morae estimation (~7.5 morae/sec natural broadcast/conversational pace)
+    kana_cnt = len(_JP_KANA_RE.findall(seg_no_ell))
+    small_kana_cnt = len(_JP_SMALL_KANA_RE.findall(seg_no_ell))
+    kanji_cnt = len(_CJK_KANJI_RE.findall(seg_no_ell))
+    morae = max(0.0, float(kana_cnt) - 0.45 * float(small_kana_cnt)) + 1.55 * float(kanji_cnt)
+    jp_sec = morae / 8.5
+
+    # English / Latin words & short uppercase acronyms (e.g. TTS, V2A, H3)
+    en_words = _LATIN_WORD_RE.findall(seg_no_ell)
+    en_sec = 0.0
+    for w in en_words:
+        if 2 <= len(w) <= 4 and w.isupper():
+            en_sec += len(w) * 0.13
+        else:
+            en_sec += max(0.18, min(0.52, len(w) * 0.044))
+
+    commas = len(_COMMA_PAUSE_RE.findall(seg_no_ell))
+    sents = len(_SENT_PAUSE_RE.findall(seg_no_ell))
+    newlines = seg.count("\n")
+    pause_sec = commas * 0.12 + sents * 0.22 + ellipses * 0.28 + newlines * 0.15
+    return jp_sec + en_sec + pause_sec
+
+
+def _estimate_tts_duration_sec(
+    prompt: str,
+    fallback_duration: float,
+    min_sec: float = 2.0,
+    max_sec: float = 120.0,
+) -> Tuple[float, bool]:
+    """
+    Estimate optimal TTS duration (in seconds) from <d>...</d> (or quoted speech)
+    inside `prompt`, supporting Japanese, English, and mixed text.
+    Returns: (estimated_seconds, used_auto_estimate).
+    """
+    segments = _extract_dialogue_segments(prompt)
+    if not segments:
+        return max(0.5, float(fallback_duration)), False
+
+    raw_sec = sum(_estimate_segment_speech_sec(seg) for seg in segments)
+    if len(segments) > 1:
+        raw_sec += 0.20 * (len(segments) - 1)
+
+    est = raw_sec * 1.06 + 0.55
+
+    ts_ends = [float(m.group(1)) for m in _TS_RANGE_RE.finditer(prompt)]
+    if ts_ends:
+        est = max(est, max(ts_ends) + 0.5)
+
+    est_snapped = math.ceil(est * 2.0) / 2.0
+    est_clamped = max(float(min_sec), min(float(max_sec), est_snapped))
+    return float(est_clamped), True
+
+
+def _split_long_segment_into_sentences(seg: str, max_sec: float = TTS_CHUNK_MAX_SEC) -> List[str]:
+    """Sub-split an overly long single <d> block into natural sentence units."""
+    if _estimate_segment_speech_sec(seg) <= max_sec:
+        return [seg.strip()]
+    parts = [p.strip() for p in _SENT_SPLIT_RE.split(seg) if p and p.strip()]
+    if len(parts) <= 1:
+        return [seg.strip()]
+    return parts
+
+
+def _rebuild_prompt_for_tts_chunk(base_prompt: str, chunk_segments: List[str]) -> str:
+    """
+    Rebuild prompt containing ONLY `chunk_segments` while preserving speaker/voice
+    definitions, intro narration cues, soundscape, and music fields.
+    """
+    text = (base_prompt or "").strip()
+    if "TTS_V2A:" in text and "detailed_description:" in text:
+        m_dd = re.search(
+            r"(detailed_description:\s*\n?)(.*?)(\n\s*(?:overall_soundscape:|non_diegetic_music:)|\Z)",
+            text,
+            re.DOTALL,
+        )
+        if m_dd:
+            dd_body = m_dd.group(2).strip()
+            intro_lines: List[str] = []
+            for ln in dd_body.splitlines():
+                s = ln.strip()
+                if not s:
+                    continue
+                if "<d>" in s or _QUOTE_SPAN_RE.search(s) or s.lower().startswith("[pause"):
+                    continue
+                intro_lines.append(s)
+            before = text[: m_dd.start(2)]
+            after = text[m_dd.end(2) :]
+            body_lines = list(intro_lines) + [f"<d>{seg}</d>" for seg in chunk_segments]
+            return f"{before}" + "\n".join(body_lines) + f"{after}"
+
+    # Plain prompt with quotes: keep speaker prefix before first quote
+    spans = list(_QUOTE_SPAN_RE.finditer(text))
+    if spans:
+        prefix = re.sub(r"[、,：:\s]+$", "", text[: spans[0].start()].strip())
+        has_jp = bool(re.search(r"[\u3040-\u30ff\u4e00-\u9fff]", text))
+        if has_jp:
+            quoted = " ".join(f"「{s}」" for s in chunk_segments)
+            return f"{prefix}、{quoted}と言う。" if prefix else f"{quoted}と言う。"
+        quoted = " ".join(f'"{s}"' for s in chunk_segments)
+        return f"{prefix}: {quoted}" if prefix else quoted
+
+    return " ".join(chunk_segments)
+
+
+def _plan_tts_sentence_chunks(
+    prompt: str,
+    target_total_dur: float,
+    auto_duration: bool,
+    auto_split: bool,
+    single_pass_max_sec: float = TTS_SINGLE_PASS_MAX_SEC,
+) -> List[Tuple[str, float]]:
+    """
+    Plan sentence-aligned TTS single-pass chunks (NEVER uses latent Context Windows).
+    - If `target_total_dur <= single_pass_max_sec` or `auto_split` is disabled:
+      returns a single `(prompt, target_total_dur)` pass.
+    - For long-form scripts (> 18s), groups sentences into balanced ~10.5s chunks
+      (never creating empty trailing windows) so each chunk is generated cleanly
+      at 1-pass quality and stitched in waveform space with voice continuity.
+    """
+    if not auto_split or float(target_total_dur) <= float(single_pass_max_sec):
+        return [(prompt, max(0.5, float(target_total_dur)))]
+
+    raw_segments = _extract_dialogue_segments(prompt)
+    if not raw_segments:
+        return [(prompt, max(0.5, float(target_total_dur)))]
+
+    units: List[str] = []
+    for seg in raw_segments:
+        units.extend(_split_long_segment_into_sentences(seg, max_sec=TTS_CHUNK_MAX_SEC))
+
+    if len(units) <= 1:
+        return [(prompt, max(0.5, float(target_total_dur)))]
+
+    unit_secs = [max(0.4, _estimate_segment_speech_sec(u)) for u in units]
+    sum_raw = sum(unit_secs)
+    # Decide balanced number of chunks around TTS_CHUNK_TARGET_SEC
+    num_chunks = max(2, int(math.ceil(sum_raw / TTS_CHUNK_TARGET_SEC)))
+    num_chunks = min(num_chunks, len(units))
+    target_per_chunk = sum_raw / float(num_chunks)
+
+    groups: List[List[str]] = []
+    cur_grp: List[str] = []
+    cur_sec = 0.0
+    for idx, (u, us) in enumerate(zip(units, unit_secs)):
+        remaining_units = len(units) - idx
+        remaining_groups = num_chunks - len(groups)
+        if cur_grp and remaining_groups > 1:
+            if (cur_sec + us > TTS_CHUNK_MAX_SEC) or (
+                cur_sec >= target_per_chunk * 0.78 and remaining_units >= remaining_groups
+            ):
+                groups.append(cur_grp)
+                cur_grp = []
+                cur_sec = 0.0
+        cur_grp.append(u)
+        cur_sec += us
+    if cur_grp:
+        groups.append(cur_grp)
+
+    if len(groups) <= 1:
+        return [(prompt, max(0.5, float(target_total_dur)))]
+
+    plan: List[Tuple[str, float]] = []
+    group_raw_secs = [sum(_estimate_segment_speech_sec(u) for u in g) + 0.25 * max(0, len(g) - 1) for g in groups]
+    total_grp_raw = sum(group_raw_secs) or 1.0
+
+    for g, g_raw in zip(groups, group_raw_secs):
+        c_prompt = _rebuild_prompt_for_tts_chunk(prompt, g)
+        if auto_duration:
+            c_dur, _ = _estimate_tts_duration_sec(c_prompt, g_raw * 1.1 + 0.8, min_sec=2.0, max_sec=single_pass_max_sec)
+        else:
+            # Distribute user's manual duration proportionally across chunks
+            share = float(target_total_dur) * (g_raw / total_grp_raw)
+            c_dur = max(2.0, min(single_pass_max_sec, math.ceil(share * 2.0) / 2.0))
+        plan.append((c_prompt, c_dur))
+
+    return plan
+
+
+def _trim_leading_silence(wf: torch.Tensor, sr: int, keep_lead_sec: float = 0.05) -> torch.Tensor:
+    """Trim excess leading dead silence from a TTS chunk while keeping a natural 50ms lead-in."""
+    cur_n = int(wf.shape[-1])
+    if cur_n <= int(sr * 0.2):
+        return wf
+    mono = wf.abs().amax(dim=tuple(range(wf.ndim - 1)))
+    peak = float(mono.max().item()) if mono.numel() > 0 else 0.0
+    if peak < 1e-4:
+        return wf
+    thresh = max(0.004, min(0.015, peak * 0.03))
+    hop = max(1, int(round(sr * 0.020)))
+    first_active = 0
+    for pos in range(0, cur_n, hop):
+        seg = mono[pos : min(cur_n, pos + hop)]
+        rms = float(torch.sqrt((seg * seg).mean()).item()) if seg.numel() > 0 else 0.0
+        if rms >= thresh:
+            first_active = pos
+            break
+    cut_start = max(0, first_active - int(round(keep_lead_sec * sr)))
+    if cut_start <= int(sr * 0.04):
+        return wf
+    out = wf[..., cut_start:].contiguous()
+    fade = min(int(sr * 0.015), out.shape[-1])
+    if fade > 1:
+        t = torch.linspace(0.0, math.pi, fade, dtype=torch.float32)
+        out[..., :fade] = out[..., :fade] * (0.5 * (1.0 - torch.cos(t)))
+    return out
+
+
+def _concat_tts_chunk_waveforms(
+    chunks: List[Dict[str, Any]],
+    gap_sec: float = TTS_CHUNK_GAP_SEC,
+) -> Tuple[Dict[str, Any], float]:
+    """Concatenate decoded TTS chunk waveforms with a natural pause gap and anti-click fades."""
+    if not chunks:
+        empty = torch.zeros((1, 2, 48000), dtype=torch.float32)
+        return {"waveform": empty, "sample_rate": 48000}, 1.0
+    if len(chunks) == 1:
+        wf = chunks[0]["waveform"]
+        sr = int(chunks[0]["sample_rate"])
+        return {"waveform": wf, "sample_rate": sr}, float(wf.shape[-1]) / float(max(1, sr))
+
+    sr = int(chunks[0]["sample_rate"])
+    gap_samples = max(0, int(round(float(gap_sec) * sr)))
+    parts: List[torch.Tensor] = []
+
+    for idx, ch in enumerate(chunks):
+        wf = ch["waveform"].detach().to("cpu", dtype=torch.float32)
+        if idx > 0:
+            wf = _trim_leading_silence(wf, sr, keep_lead_sec=0.05)
+            if gap_samples > 0:
+                gap = torch.zeros((*wf.shape[:-1], gap_samples), dtype=torch.float32)
+                parts.append(gap)
+        parts.append(wf)
+
+    joined = torch.cat(parts, dim=-1).contiguous().clamp(-1.0, 1.0)
+    out_dur = float(joined.shape[-1]) / float(max(1, sr))
+    return {"waveform": joined, "sample_rate": sr}, out_dur
+
 
 def _distribute_items_by_weight(items: List[str], num_windows: int, windows: List[Dict[str, int]]) -> List[List[str]]:
     """
@@ -1587,12 +1871,18 @@ class ComfyUIH3TTS:
         orig_video_tensor: Optional[torch.Tensor] = None
         out_fps = H3_FPS
 
+        auto_duration = bool(state.get("autoDuration", True))
+        used_auto_dur = False
+
         if effective_mode == "v2a" and video_path is not None:
             orig_video_tensor, out_fps, exact_dur = _load_video_frames_streaming(video_path, trim_s, trim_e)
             raw_h3_frames = max(5, int(round(exact_dur * H3_FPS)))
             total_frames = snap_h3_frames_ceil(raw_h3_frames, min_frames=22)
         else:
-            exact_dur = max(0.5, float(duration))
+            if auto_duration:
+                exact_dur, used_auto_dur = _estimate_tts_duration_sec(active_prompt, float(duration))
+            else:
+                exact_dur = max(0.5, float(duration))
             raw_h3_frames = max(5, int(round(exact_dur * H3_FPS)))
             total_frames = snap_h3_frames_ceil(raw_h3_frames, min_frames=22)
 
@@ -1604,8 +1894,8 @@ class ComfyUIH3TTS:
         win_prompts = _split_prompt_for_windows(active_prompt, windows, enabled=(use_ccw and auto_split_script))
 
         logger.info(
-            "[H3-TTS] mode=%s | dur=%.2fs -> %df | fps=%.2f | refs=%d | fuse=%s | windows=%d (ctx=%d, ov=%d, auto_split=%s) | steps=%d | cfg=%.2f",
-            effective_mode.upper(), exact_dur, total_frames, out_fps, len(ref_images),
+            "[H3-TTS] mode=%s | dur=%.2fs%s -> %df | fps=%.2f | refs=%d | fuse=%s | windows=%d (ctx=%d, ov=%d, auto_split=%s) | steps=%d | cfg=%.2f",
+            effective_mode.upper(), exact_dur, " [auto]" if used_auto_dur else "", total_frames, out_fps, len(ref_images),
             fuse_method, len(windows), context_length, context_overlap, auto_split_script, steps, cfg,
         )
 
@@ -1615,40 +1905,92 @@ class ComfyUIH3TTS:
 
         try:
             if effective_mode == "tts":
-                if use_ccw:
-                    audio_latent_dict = self._run_chained_ccw_tts(
-                        model, clip, vae_video, vae_audio, win_prompts, negative,
-                        windows, total_frames, steps, cfg, sampler_name, scheduler, seed,
-                        audio_anchor_strength, video_anchor_strength, audio_crossfade,
-                        ref_image_size, ref_images, ref_audio,
-                        seed_offset_per_window, cache_conditioning, unique_id,
-                    )
-                else:
-                    _send_progress(unique_id, "Conditioning (TTS)", 0.08, "running")
+                # TTS uses sentence-aligned single-pass generation + waveform stitching
+                # (NEVER latent Context Windows, which blend overlapping speech and cause artifacts).
+                tts_chunks = _plan_tts_sentence_chunks(
+                    active_prompt,
+                    target_total_dur=exact_dur,
+                    auto_duration=auto_duration,
+                    auto_split=auto_split_script,
+                )
+                num_chunks = len(tts_chunks)
+                logger.info(
+                    "[H3-TTS] TTS plan: %d sentence chunk(s) | durations=%s | voice_chain=%s",
+                    num_chunks,
+                    [f"{d:.1f}s" for _, d in tts_chunks],
+                    "user_ref_audio" if ref_audio is not None else ("chunk1_ref_audio" if num_chunks > 1 else "none"),
+                )
+
+                decoded_chunks: List[Dict[str, Any]] = []
+                active_ref_audio = ref_audio
+
+                for c_idx, (c_prompt, c_dur) in enumerate(tts_chunks):
+                    c_frames = snap_h3_frames_ceil(max(5, int(round(c_dur * H3_FPS))), min_frames=22)
+                    p_base = 0.05 + 0.90 * (c_idx / float(num_chunks))
+                    p_cond_end = 0.05 + 0.90 * ((c_idx + 0.15) / float(num_chunks))
+                    p_samp_end = 0.05 + 0.90 * ((c_idx + 0.88) / float(num_chunks))
+                    p_dec_end = 0.05 + 0.90 * ((c_idx + 1.0) / float(num_chunks))
+
+                    lbl = f"TTS {c_idx + 1}/{num_chunks}" if num_chunks > 1 else "TTS"
+                    _send_progress(unique_id, f"Conditioning ({lbl} • {c_dur:.1f}s)", p_base, "running")
                     pos, av_lat = self._get_or_build_ref2v(
-                        cache_conditioning, clip, active_prompt, 32, 32, total_frames,
-                        ref_image_size, vae_video, vae_audio, ref_images, None, ref_audio,
+                        cache_conditioning, clip, c_prompt, 32, 32, c_frames,
+                        ref_image_size, vae_video, vae_audio, ref_images, None, active_ref_audio,
                     )
+
+                    c_seed = int(seed) + (c_idx if seed_offset_per_window else 0)
                     m_clone = model.clone()
                     _strip_existing_context_wrappers(m_clone)
                     try:
-                        if use_native_cw:
-                            ctx_f = snap_h3_frames_nearest(context_length, min_frames=22)
-                            ov_f = min(ctx_f - H3_FRAME_STEP, snap_h3_frames_nearest(context_overlap, min_frames=5))
-                            m_clone = self._apply_native_cw(m_clone, ctx_f, ov_f, fuse_method, freenoise)
                         out_lat = _run_sampler(
                             m_clone, pos, negative, av_lat,
-                            steps, cfg, sampler_name, scheduler, seed,
+                            steps, cfg, sampler_name, scheduler, c_seed,
                             unique_id=unique_id,
-                            progress_range=(0.15, 0.88),
-                            stage_label=f"TTS Sampling ({total_frames}f)",
+                            progress_range=(p_cond_end, p_samp_end),
+                            stage_label=f"{lbl} Sampling ({c_frames}f)",
                         )
                     finally:
                         _release_cloned_patcher(m_clone)
                         del m_clone
+
                     _, out_a = _split_av_nested(out_lat["samples"])
-                    audio_latent_dict = {"samples": out_a.detach().to("cpu")}
-                    del out_lat, out_a
+                    c_audio_lat = {"samples": out_a.detach().to("cpu")}
+                    del out_lat, out_a, av_lat
+
+                    _send_progress(unique_id, f"Decoding audio ({lbl})", p_samp_end, "running")
+                    c_dec = _call_comfy_node("VAEDecodeAudio", samples=c_audio_lat, vae=vae_audio)[0]
+                    del c_audio_lat
+
+                    c_trim = c_dur if (trim_to_exact_duration or num_chunks > 1) else None
+                    c_clean, _ = _sanitize_and_trim_audio(c_dec, c_trim, smart_tts_tail=True)
+                    decoded_chunks.append(c_clean)
+
+                    # Voice continuity: if no user ref_audio was supplied, reuse Chunk 1's clean
+                    # speech (up to 8s) as ref_audio for Chunks 2..N so the speaker stays consistent.
+                    if c_idx == 0 and active_ref_audio is None and num_chunks > 1:
+                        sr0 = int(c_clean["sample_rate"])
+                        wf0 = c_clean["waveform"]
+                        max_ref_n = int(round(TTS_REF_AUDIO_MAX_SEC * sr0))
+                        active_ref_audio = {
+                            "waveform": wf0[..., :max_ref_n].contiguous(),
+                            "sample_rate": sr0,
+                        }
+
+                    _send_progress(unique_id, f"Completed {lbl}", p_dec_end, "running")
+                    _maybe_soft_empty_cache()
+
+                clean_audio, final_dur = _concat_tts_chunk_waveforms(decoded_chunks, gap_sec=TTS_CHUNK_GAP_SEC)
+                del decoded_chunks
+                gc.collect()
+
+                out_images = ExecutionBlocker(None) if ExecutionBlocker is not None else torch.empty((0, 64, 64, 3), dtype=torch.float32, device="cpu")
+                _send_progress(
+                    unique_id,
+                    f"Completed (TTS • {final_dur:.2f}s)",
+                    1.0,
+                    "done",
+                )
+                return (out_images, clean_audio, float(out_fps), float(final_dur))
             else:
                 assert orig_video_tensor is not None
                 _send_progress(unique_id, "Preparing V2A guide video", 0.05, "running")

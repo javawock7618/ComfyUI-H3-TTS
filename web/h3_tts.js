@@ -41,6 +41,70 @@ function computeWindowCount(totalF, ctxF, ovF, absorbTail = 0) {
     return count;
 }
 
+const TTS_SINGLE_PASS_MAX_SEC = 20.0;
+const TTS_CHUNK_TARGET_SEC = 10.5;
+
+function estimateTtsDurationSec(promptText, fallbackSec) {
+    if (!promptText || typeof promptText !== "string") return { dur: fallbackSec, auto: false, chunks: 1 };
+    const segments = [];
+    const dRe = /<d>([\s\S]*?)<\/d>/gi;
+    let m;
+    while ((m = dRe.exec(promptText)) !== null) {
+        const inner = (m[1] || "").trim();
+        if (inner) segments.push(inner);
+    }
+    if (segments.length === 0) {
+        const qRe = /(?:「([^」]+)」|『([^』]+)』|“([^”]+)”|"([^"]+)")/g;
+        while ((m = qRe.exec(promptText)) !== null) {
+            const inner = (m[1] || m[2] || m[3] || m[4] || "").trim();
+            if (inner) segments.push(inner);
+        }
+    }
+    if (segments.length === 0) return { dur: fallbackSec, auto: false, chunks: 1 };
+
+    let rawSec = 0.0;
+    for (const seg of segments) {
+        const ellipses = (seg.match(/…+|\.{3,}/g) || []).length;
+        const noEll = seg.replace(/…+|\.{3,}/g, " ");
+        const kanaCnt = (noEll.match(/[ぁ-ゖァ-ヺー]/g) || []).length;
+        const smallCnt = (noEll.match(/[ぁぃぅぇぉゃゅょゎァィゥェォャュョヮヵヶ]/g) || []).length;
+        const kanjiCnt = (noEll.match(/[\u4e00-\u9fff]/g) || []).length;
+        const morae = Math.max(0, kanaCnt - 0.45 * smallCnt) + 1.55 * kanjiCnt;
+        const jpSec = morae / 8.5;
+
+        const enWords = noEll.match(/[A-Za-z0-9]+(?:'[A-Za-z0-9]+)*/g) || [];
+        let enSec = 0.0;
+        for (const w of enWords) {
+            if (w.length >= 2 && w.length <= 4 && w === w.toUpperCase() && /[A-Z]/.test(w)) {
+                enSec += w.length * 0.13;
+            } else {
+                enSec += Math.max(0.18, Math.min(0.52, w.length * 0.044));
+            }
+        }
+
+        const commas = (noEll.match(/[、,：:]/g) || []).length;
+        const sents = (noEll.match(/[。!?！？]/g) || []).length + (noEll.match(/(?:^|[^.])\.(?=[^.]|$)/g) || []).length;
+        const newlines = (seg.match(/\n/g) || []).length;
+        rawSec += jpSec + enSec + commas * 0.12 + sents * 0.22 + ellipses * 0.28 + newlines * 0.15;
+    }
+    if (segments.length > 1) {
+        rawSec += 0.20 * (segments.length - 1);
+    }
+
+    let est = rawSec * 1.06 + 0.55;
+    const tsRe = /\[\s*\d+(?:\.\d+)?\s*[-–~]\s*(\d+(?:\.\d+)?)\s*s?\s*\]/gi;
+    let maxTs = 0;
+    while ((m = tsRe.exec(promptText)) !== null) {
+        const v = Number(m[1]);
+        if (Number.isFinite(v) && v > maxTs) maxTs = v;
+    }
+    if (maxTs > 0) est = Math.max(est, maxTs + 0.5);
+
+    const snapped = Math.max(2.0, Math.min(120.0, Math.ceil(est * 2.0) / 2.0));
+    const chunks = snapped > TTS_SINGLE_PASS_MAX_SEC ? Math.max(2, Math.ceil(rawSec / TTS_CHUNK_TARGET_SEC)) : 1;
+    return { dur: snapped, auto: true, chunks };
+}
+
 function clamp(v, lo, hi) {
     return Math.max(lo, Math.min(hi, v));
 }
@@ -1114,6 +1178,7 @@ function buildH3TTSUI(node) {
         slotsCollapsed: false,
         seedRandom: true,
         autoSplitScript: true,
+        autoDuration: true,
         videoName: "",
         trimStart: 0.0,
         trimEnd: 1.0,
@@ -1134,6 +1199,7 @@ function buildH3TTSUI(node) {
         if (typeof parsed.slotsCollapsed === "boolean") state.slotsCollapsed = parsed.slotsCollapsed;
         if (typeof parsed.seedRandom === "boolean") state.seedRandom = parsed.seedRandom;
         if (typeof parsed.autoSplitScript === "boolean") state.autoSplitScript = parsed.autoSplitScript;
+        if (typeof parsed.autoDuration === "boolean") state.autoDuration = parsed.autoDuration;
         if (typeof parsed.videoName === "string") state.videoName = parsed.videoName;
         if (Number.isFinite(Number(parsed.trimStart))) state.trimStart = clamp(Number(parsed.trimStart), 0.0, 0.99);
         if (Number.isFinite(Number(parsed.trimEnd))) state.trimEnd = clamp(Number(parsed.trimEnd), state.trimStart + 0.01, 1.0);
@@ -1153,6 +1219,7 @@ function buildH3TTSUI(node) {
             slotsCollapsed: state.slotsCollapsed,
             seedRandom: state.seedRandom,
             autoSplitScript: state.autoSplitScript,
+            autoDuration: state.autoDuration,
             videoName: state.videoName,
             trimStart: Number(state.trimStart.toFixed(4)),
             trimEnd: Number(state.trimEnd.toFixed(4)),
@@ -1659,6 +1726,7 @@ function buildH3TTSUI(node) {
     promptArea.addEventListener("input", () => {
         const w = getWidget("prompt");
         if (w) w.value = promptArea.value;
+        if (state.autoDuration) syncBadges();
     });
     stopCanvasEvent(promptArea);
     promptCard.append(promptHead, promptArea);
@@ -1812,8 +1880,9 @@ function buildH3TTSUI(node) {
     const audAncField = makeField("Aud Anc", audAncBox.el, "Chained-CCW audio overlap anchor strength");
     const xfadeField = makeField("Xfade", xfadeBox.el, "Audio latent crossfade tokens (float32)");
 
+    const fuseField = makeField("Fuse", fuseSel, "V2A Context Windows mode (TTS uses sentence chunking automatically)");
     cwRow.append(
-        makeField("Fuse", fuseSel, "chained-ccw recommended for long audio"),
+        fuseField,
         ctxField, ovField, audAncField, xfadeField,
     );
 
@@ -1856,7 +1925,21 @@ function buildH3TTSUI(node) {
     });
     stopCanvasEvent(togAutoSplit);
 
-    toggleStrip.append(togTrim, togCache, togAutoSplit, togWinSeed, togFreeNoise);
+    const togAutoDur = document.createElement("button");
+    togAutoDur.type = "button";
+    togAutoDur.className = "h3tts-toggle";
+    togAutoDur.textContent = "Auto Dur";
+    togAutoDur.title = "Automatically estimate TTS duration from <d>...</d> or quoted speech in prompt";
+    togAutoDur.addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.autoDuration = !state.autoDuration;
+        togAutoDur.classList.toggle("on", state.autoDuration);
+        saveState();
+        syncBadges();
+    });
+    stopCanvasEvent(togAutoDur);
+
+    toggleStrip.append(togAutoDur, togTrim, togCache, togAutoSplit, togWinSeed, togFreeNoise);
     cwCard.append(cwHead, cwRow, toggleStrip);
 
     body.append(mediaRow, promptCard, genCard, cwCard);
@@ -1900,32 +1983,55 @@ function buildH3TTSUI(node) {
         promptExtTag.textContent = extPrompt ? "External prompt_in" : "";
 
         const isV2A = eff === "v2a";
-        durField.classList.toggle("disabled", isV2A);
+        const useAutoDur = !isV2A && Boolean(state.autoDuration);
+        durField.classList.toggle("disabled", isV2A || useAutoDur);
         guideField.classList.toggle("disabled", !isV2A);
+        togAutoDur.classList.toggle("disabled", isV2A);
+        togAutoDur.classList.toggle("on", Boolean(state.autoDuration));
 
         const fuse = getWidget("fuse_method")?.value || "chained-ccw";
         const isNone = fuse === "none";
         const isCCW = fuse === "chained-ccw";
-        ctxField.classList.toggle("disabled", isNone);
-        ovField.classList.toggle("disabled", isNone);
-        audAncField.classList.toggle("disabled", !isCCW);
-        xfadeField.classList.toggle("disabled", !isCCW);
-        togAutoSplit.classList.toggle("disabled", !isCCW);
+        // Latent Context Windows are V2A-only; TTS uses clean sentence-chunked single-pass generation.
+        fuseField.classList.toggle("disabled", !isV2A);
+        ctxField.classList.toggle("disabled", !isV2A || isNone);
+        ovField.classList.toggle("disabled", !isV2A || isNone);
+        audAncField.classList.toggle("disabled", !isV2A || !isCCW);
+        xfadeField.classList.toggle("disabled", !isV2A || !isCCW);
+        togAutoSplit.classList.toggle("disabled", isV2A && !isCCW);
         togAutoSplit.classList.toggle("on", Boolean(state.autoSplitScript));
-        togWinSeed.classList.toggle("disabled", !isCCW);
-        togFreeNoise.classList.toggle("disabled", isNone || isCCW);
+        togWinSeed.classList.toggle("disabled", isV2A && !isCCW);
+        togFreeNoise.classList.toggle("disabled", !isV2A || isNone || isCCW);
 
-        if (isNone) {
-            winBadge.textContent = "1W (Full)";
+        const manualDur = Number(getWidget("duration")?.value ?? 9.0);
+        if (!isV2A) {
+            if (useAutoDur && extPrompt) {
+                winBadge.textContent = "Auto • prompt_in";
+            } else if (useAutoDur) {
+                const est = estimateTtsDurationSec(promptArea.value, manualDur);
+                const nCh = state.autoSplitScript ? est.chunks : 1;
+                if (est.auto) {
+                    winBadge.textContent = nCh > 1 ? `Auto ${est.dur.toFixed(1)}s • ${nCh}C` : `Auto ${est.dur.toFixed(1)}s • 1P`;
+                } else {
+                    const totalF = snapH3Ceil(Math.round(manualDur * 24), 22);
+                    winBadge.textContent = `1P • ${totalF}f`;
+                }
+            } else {
+                const totalF = snapH3Ceil(Math.round(manualDur * 24), 22);
+                const nCh = (state.autoSplitScript && manualDur > TTS_SINGLE_PASS_MAX_SEC) ? Math.max(2, Math.ceil(manualDur / TTS_CHUNK_TARGET_SEC)) : 1;
+                winBadge.textContent = nCh > 1 ? `${nCh}C • ${manualDur.toFixed(1)}s` : `1P • ${totalF}f`;
+            }
         } else {
-            const activeDur = isV2A && state.videoDuration > 0
-                ? state.videoDuration * (state.trimEnd - state.trimStart)
-                : Number(getWidget("duration")?.value ?? 9.0);
-            const totalF = snapH3Ceil(Math.round(activeDur * 24), 22);
-            const c = Number(getWidget("context_length")?.value ?? 124);
-            const o = Number(getWidget("context_overlap")?.value ?? 39);
-            const nw = computeWindowCount(totalF, c, o, isV2A ? 0 : TTS_OVERHANG_ABSORB_FRAMES);
-            winBadge.textContent = `${nw}W • ${totalF}f`;
+            const activeDur = state.videoDuration > 0 ? state.videoDuration * (state.trimEnd - state.trimStart) : manualDur;
+            if (isNone) {
+                winBadge.textContent = "1W (Full)";
+            } else {
+                const totalF = snapH3Ceil(Math.round(activeDur * 24), 22);
+                const c = Number(getWidget("context_length")?.value ?? 124);
+                const o = Number(getWidget("context_overlap")?.value ?? 39);
+                const nw = computeWindowCount(totalF, c, o, 0);
+                winBadge.textContent = `${nw}W • ${totalF}f`;
+            }
         }
     };
 
